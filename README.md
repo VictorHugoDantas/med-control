@@ -314,4 +314,3 @@ testes/              testes com pytest
 ## 👥 Integrantes do Projeto
 * Victor Hugo Dantas
 * Pedro da Silva Andrade
-* Mateus Volkmer Amaral
