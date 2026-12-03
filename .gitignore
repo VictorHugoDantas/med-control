@@ -22,3 +22,7 @@ medicamentos.json
 
 # Node
 node_modules/
+
+# Relatórios gerados pelos scanners de segurança
+*.sarif
+trivy-*.txt
