@@ -1,0 +1,31 @@
+groups:
+  - name: medcontrol
+    rules:
+      - alert: ApiFora
+        expr: up{job="medcontrol-api"} == 0
+        for: 30s
+        labels:
+          severidade: critica
+        annotations:
+          resumo: "API do MedControl não responde ao Prometheus"
+
+      - alert: TaxaDeErroAlta
+        expr: |
+          sum(rate(medcontrol_http_requests_total{status=~"5.."}[1m]))
+            / sum(rate(medcontrol_http_requests_total[1m])) > 0.05
+        for: 1m
+        labels:
+          severidade: alta
+        annotations:
+          resumo: "Mais de 5% das requisições estão retornando erro 5xx"
+
+      # A rota de CEP fica de fora porque o tempo dela depende do ViaCEP
+      # (serviço externo). Sem isso o alerta disparava mesmo com a API saudável.
+      - alert: LatenciaAlta
+        expr: |
+          histogram_quantile(0.95, sum by (le) (rate(medcontrol_http_request_duration_seconds_bucket{rota!="/api/cep/<cep>"}[1m]))) > 0.5
+        for: 2m
+        labels:
+          severidade: media
+        annotations:
+          resumo: "p95 de latência acima de 500ms"

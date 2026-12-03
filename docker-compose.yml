@@ -1,5 +1,9 @@
+name: med-control
+
 services:
+  # Menu interativo (terminal): docker compose run --rm app
   app:
+    profiles: ["cli"]
     build:
       context: .
       args:
@@ -20,6 +24,33 @@ services:
         condition: service_healthy
     stdin_open: true
     tty: true
+
+  # API HTTP instrumentada (métricas em /metrics, logs JSON no stdout)
+  api:
+    build:
+      context: .
+      args:
+        VERSION: ${APP_VERSION:-dev}
+    image: ${API_IMAGE:-med-control:dev}
+    container_name: medcontrol-api
+    command: ["gunicorn", "--pythonpath", "/app/src", "--bind", "0.0.0.0:8000",
+              "--workers", "1", "--threads", "4", "api:app"]
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      FALHA_SIMULADA_PCT: ${FALHA_SIMULADA_PCT:-0}
+      LATENCIA_EXTRA_MS: ${LATENCIA_EXTRA_MS:-0}
+    volumes:
+      - api_data:/data
+    ports:
+      - "127.0.0.1:8000:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+    restart: unless-stopped
 
   db:
     image: postgres:16-alpine
@@ -49,7 +80,68 @@ services:
       timeout: 3s
       retries: 10
 
+  # ---------- Observabilidade ----------
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    container_name: medcontrol-prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=7d
+    volumes:
+      - ./observabilidade/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./observabilidade/prometheus/alertas.yml:/etc/prometheus/alertas.yml:ro
+      - prometheus_data:/prometheus
+    ports:
+      - "127.0.0.1:9090:9090"
+    restart: unless-stopped
+
+  loki:
+    image: grafana/loki:3.5.3
+    container_name: medcontrol-loki
+    command: ["-config.file=/etc/loki/loki.yml"]
+    volumes:
+      - ./observabilidade/loki/loki.yml:/etc/loki/loki.yml:ro
+      - loki_data:/loki
+    restart: unless-stopped
+
+  alloy:
+    image: grafana/alloy:v1.10.0
+    container_name: medcontrol-alloy
+    command: ["run", "/etc/alloy/config.alloy", "--storage.path=/var/lib/alloy/data"]
+    volumes:
+      - ./observabilidade/alloy/config.alloy:/etc/alloy/config.alloy:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    depends_on:
+      - loki
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:12.1.0
+    container_name: medcontrol-grafana
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-admin}
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/medcontrol.json
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+    volumes:
+      - ./observabilidade/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./observabilidade/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      - prometheus
+      - loki
+    restart: unless-stopped
+
 volumes:
   app_data:
+  api_data:
   db_data:
   cache_data:
+  prometheus_data:
+  loki_data:
+  grafana_data:

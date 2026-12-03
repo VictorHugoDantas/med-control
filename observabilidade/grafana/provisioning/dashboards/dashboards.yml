@@ -1,0 +1,9 @@
+apiVersion: 1
+
+providers:
+  - name: medcontrol
+    folder: MedControl
+    type: file
+    disableDeletion: true
+    options:
+      path: /var/lib/grafana/dashboards
