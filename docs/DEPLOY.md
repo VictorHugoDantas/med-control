@@ -7,8 +7,10 @@ O arquivo `.github/workflows/ci.yml` roda em toda push na `main`, em PRs e em ta
 | Job | Quando roda | O que faz |
 |-----|-------------|-----------|
 | `build-and-test` | sempre | ruff + pytest. Em tag, confere se a tag bate com o arquivo `VERSION` |
-| `publish-image` | push na main ou tag | build da imagem e push para o GHCR |
-| `deploy-homologacao` | push na main ou tag | sobe o container, roda o smoke test e marca a imagem como `homologacao` |
+| `sast` | sempre | Bandit (SAST) e Trivy no repositório (dependências, segredos e Dockerfile) |
+| `publish-image` | sempre (push no GHCR só em push na main ou tag) | build da imagem, Trivy na imagem, smoke test da API e push para o GHCR |
+| `deploy-homologacao` | push na main ou tag | sobe o container, roda os smoke tests (menu e API) e marca a imagem como `homologacao` |
+| `deploy-local` | push na main com `DEPLOY_LOCAL=true` | atualiza a API na máquina com Grafana/Prometheus/Loki (runner self-hosted) |
 | `deploy-producao` | só em tag | promove a versão para `producao`, roda o smoke test e faz rollback automático se falhar |
 | `release` | só em tag | cria a release no GitHub com as notas geradas |
 
