@@ -9,9 +9,13 @@ on:
 
 env:
   REGISTRY: ghcr.io
+  # Versão do Trivy fixada pelo digest: se a tag for alterada no Docker Hub,
+  # o pipeline continua usando exatamente a mesma imagem.
+  TRIVY_IMAGE: aquasec/trivy:0.65.0@sha256:a22415a38938a56c379387a8163fcb0ce38b10ace73e593475d3658d578b2436
 
 jobs:
   build-and-test:
+    name: Lint e testes
     runs-on: ubuntu-latest
 
     steps:
@@ -46,9 +50,77 @@ jobs:
           exit 1
         fi
 
+  sast:
+    name: Segurança (SAST, dependências e segredos)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Configurar Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.11'
+
+    - name: Instalar Bandit
+      run: pip install "bandit[sarif]==1.8.6"
+
+    - name: SAST - Bandit (relatório SARIF)
+      run: bandit -r src -f sarif -o bandit.sarif --exit-zero
+
+    - name: SAST - Bandit (bloqueia achados de severidade média ou alta)
+      run: bandit -r src --severity-level medium --confidence-level medium
+
+    - name: Trivy - relatório SARIF
+      if: always()
+      run: |
+        docker run --rm -v "$PWD:/src" -v trivy-cache:/root/.cache "$TRIVY_IMAGE" fs \
+          --scanners vuln,secret,misconfig \
+          --skip-dirs node_modules \
+          --format sarif --output /src/trivy-fs.sarif \
+          /src
+
+    - name: Trivy - vulnerabilidades em dependências, segredos e Dockerfile
+      run: |
+        set +e
+        docker run --rm -v "$PWD:/src" -v trivy-cache:/root/.cache "$TRIVY_IMAGE" fs \
+          --scanners vuln,secret,misconfig \
+          --severity HIGH,CRITICAL --ignore-unfixed \
+          --skip-dirs node_modules \
+          --exit-code 1 \
+          /src > trivy-fs.txt
+        RESULTADO=$?
+        cat trivy-fs.txt
+        {
+          echo "### Trivy - código e dependências"
+          echo '```'
+          cat trivy-fs.txt
+          echo '```'
+        } >> "$GITHUB_STEP_SUMMARY"
+        exit $RESULTADO
+
+    - name: Enviar resultado do Bandit para a aba Security
+      if: always()
+      continue-on-error: true
+      uses: github/codeql-action/upload-sarif@v4
+      with:
+        sarif_file: bandit.sarif
+        category: bandit
+
+    - name: Enviar resultado do Trivy para a aba Security
+      if: always()
+      continue-on-error: true
+      uses: github/codeql-action/upload-sarif@v4
+      with:
+        sarif_file: trivy-fs.sarif
+        category: trivy-fs
+
   publish-image:
-    needs: build-and-test
-    if: github.event_name == 'push'
+    name: Build, scan da imagem e publicação
+    needs: [build-and-test, sast]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -63,15 +135,12 @@ jobs:
     - name: Definir nome da imagem
       id: vars
       run: |
-        echo "image=${REGISTRY}/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
-        echo "sha_tag=sha-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
-
-    - name: Login no GHCR
-      uses: docker/login-action@v3
-      with:
-        registry: ${{ env.REGISTRY }}
-        username: ${{ github.actor }}
-        password: ${{ secrets.GITHUB_TOKEN }}
+        {
+          echo "image=${REGISTRY}/${GITHUB_REPOSITORY,,}"
+          echo "sha_tag=sha-${GITHUB_SHA::7}"
+          echo "commit=${GITHUB_SHA::7}"
+          echo "versao=$(tr -d '[:space:]' < VERSION)"
+        } >> "$GITHUB_OUTPUT"
 
     - name: Gerar tags (semver)
       id: meta
@@ -87,7 +156,48 @@ jobs:
 
     - uses: docker/setup-buildx-action@v3
 
-    - name: Build e push
+    - name: Build da imagem
+      uses: docker/build-push-action@v6
+      with:
+        context: .
+        load: true
+        tags: med-control:ci
+        build-args: |
+          VERSION=${{ steps.vars.outputs.versao }}
+          COMMIT=${{ steps.vars.outputs.commit }}
+        cache-from: type=gha
+        cache-to: type=gha,mode=max
+
+    - name: Trivy - vulnerabilidades da imagem
+      run: |
+        set +e
+        docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v trivy-cache:/root/.cache "$TRIVY_IMAGE" image \
+          --severity HIGH,CRITICAL --ignore-unfixed \
+          --exit-code 1 \
+          med-control:ci > trivy-imagem.txt
+        RESULTADO=$?
+        cat trivy-imagem.txt
+        {
+          echo "### Trivy - imagem Docker"
+          echo '```'
+          cat trivy-imagem.txt
+          echo '```'
+        } >> "$GITHUB_STEP_SUMMARY"
+        exit $RESULTADO
+
+    - name: Smoke test da API (health e métricas)
+      run: bash scripts/smoke_test_api.sh med-control:ci
+
+    - name: Login no GHCR
+      if: github.event_name == 'push'
+      uses: docker/login-action@v3
+      with:
+        registry: ${{ env.REGISTRY }}
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+
+    - name: Publicar no GHCR
+      if: github.event_name == 'push'
       uses: docker/build-push-action@v6
       with:
         context: .
@@ -95,12 +205,13 @@ jobs:
         tags: ${{ steps.meta.outputs.tags }}
         labels: ${{ steps.meta.outputs.labels }}
         build-args: |
-          VERSION=${{ steps.meta.outputs.version }}
+          VERSION=${{ steps.vars.outputs.versao }}
+          COMMIT=${{ steps.vars.outputs.commit }}
         cache-from: type=gha
-        cache-to: type=gha,mode=max
 
   deploy-homologacao:
     needs: publish-image
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     environment: homologacao
     permissions:
@@ -125,12 +236,46 @@ jobs:
       run: |
         docker pull "$IMAGE"
         bash scripts/smoke_test.sh "$IMAGE"
+        bash scripts/smoke_test_api.sh "$IMAGE"
 
     - name: Marcar imagem como homologacao
       run: |
         docker buildx imagetools create \
           -t "${{ needs.publish-image.outputs.image }}:homologacao" \
           "${{ needs.publish-image.outputs.image }}:${{ needs.publish-image.outputs.sha_tag }}"
+
+  # Atualiza a API na máquina onde estão rodando Grafana, Prometheus e Loki.
+  # Só roda se existir um runner self-hosted registrado no repositório e a
+  # variável DEPLOY_LOCAL=true estiver criada em
+  # Settings > Secrets and variables > Actions > Variables.
+  deploy-local:
+    name: Deploy no ambiente com observabilidade
+    needs: [publish-image, deploy-homologacao]
+    if: github.event_name == 'push' && vars.DEPLOY_LOCAL == 'true'
+    runs-on: self-hosted
+    env:
+      API_IMAGE: ${{ needs.publish-image.outputs.image }}:${{ needs.publish-image.outputs.sha_tag }}
+      # o compose exige essa variável por causa do serviço db, que não é mexido aqui
+      POSTGRES_PASSWORD: nao-usado-pela-api
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Login no GHCR
+      uses: docker/login-action@v3
+      with:
+        registry: ${{ env.REGISTRY }}
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+
+    - name: Baixar a nova imagem
+      run: docker pull ${{ env.API_IMAGE }}
+
+    - name: Atualizar o container da API
+      run: docker compose up -d --no-deps --no-build --wait api
+
+    - name: Conferir versão no ar
+      run: docker compose exec -T api python -c "import urllib.request as u; print(u.urlopen('http://localhost:8000/health').read().decode())"
 
   deploy-producao:
     needs: [publish-image, deploy-homologacao]
